@@ -79,3 +79,20 @@ export const HeroPattern = () => (
     </g>
   </svg>
 )
+
+export const IconFirst = () => <Svg size={20}><path d="M6 5v14M18 6l-7 6 7 6" /></Svg>
+export const IconPrev = () => <Svg size={20}><path d="M15 6l-6 6 6 6" /></Svg>
+export const IconNext = () => <Svg size={20}><path d="M9 6l6 6-6 6" /></Svg>
+export const IconLast = () => <Svg size={20}><path d="M18 5v14M6 6l7 6-7 6" /></Svg>
+export const IconSound = () => (
+  <Svg size={18}>
+    <path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" />
+    <path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11" />
+  </Svg>
+)
+export const IconMute = () => (
+  <Svg size={18}>
+    <path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" />
+    <path d="M16 9.5l5 5M21 9.5l-5 5" />
+  </Svg>
+)

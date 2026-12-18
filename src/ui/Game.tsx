@@ -1,9 +1,13 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Chessboard, defaultPieces } from 'react-chessboard'
-import type { Square } from 'chess.js'
+import { Chess, type Square } from 'chess.js'
 import { liveClock, useGame, type GameOptions, type GameRecord } from '../game/useGame'
-import { colorName, describeResult, material, type Color } from '../game/rules'
-import { HeroPattern, IconBack, IconExit, IconFlag, IconFlip, IconHandshake } from './Icons'
+import { colorName, describeResult, material, replay, type Color } from '../game/rules'
+import { isMuted, moveSound, play, setMuted } from '../game/sound'
+import {
+  HeroPattern, IconBack, IconExit, IconFirst, IconFlag, IconFlip, IconHandshake,
+  IconLast, IconMute, IconNext, IconPrev, IconSound,
+} from './Icons'
 
 const LIGHT = '#eef2fb'
 const DARK = '#7590d6'
@@ -22,6 +26,18 @@ function formatClock(ms: number) {
   if (ms < 20_000) return (ms / 1000).toFixed(1)
   const s = Math.ceil(ms / 1000)
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
+
+/** Куда фигура могла бы пойти, если бы сейчас был её ход (для подсказок предхода) */
+function premoveTargets(fen: string, from: Square): string[] {
+  const parts = fen.split(' ')
+  parts[1] = parts[1] === 'w' ? 'b' : 'w'
+  parts[3] = '-'
+  try {
+    return new Chess(parts.join(' ')).moves({ square: from, verbose: true }).map((m) => m.to)
+  } catch {
+    return []
+  }
 }
 
 function PlayerBar(props: {
@@ -63,17 +79,29 @@ function PlayerBar(props: {
   )
 }
 
-function MoveList({ sans }: { sans: string[] }) {
+function MoveList({ sans, current, onPick }: { sans: string[]; current: number; onPick: (ply: number) => void }) {
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    box.current?.querySelector('.mv.cur')?.scrollIntoView({ block: 'nearest' })
+  }, [current, sans.length])
   const rows = []
   for (let i = 0; i < sans.length; i += 2) rows.push([sans[i], sans[i + 1]])
   return (
-    <div className="moves" ref={(el) => el?.scrollTo(0, el.scrollHeight)}>
+    <div className="moves" ref={box}>
       {rows.length === 0 && <p className="muted">Ходов пока нет</p>}
       {rows.map(([w, b], i) => (
         <div key={i} className="mrow">
           <span className="mnum">{i + 1}.</span>
-          <span className={`mv ${i * 2 === sans.length - 1 ? 'last' : ''}`}>{w}</span>
-          <span className={`mv ${i * 2 + 1 === sans.length - 1 ? 'last' : ''}`}>{b ?? ''}</span>
+          <button className={`mv ${i * 2 === current ? 'cur' : ''}`} onClick={() => onPick(i * 2 + 1)}>
+            {w}
+          </button>
+          {b !== undefined ? (
+            <button className={`mv ${i * 2 + 1 === current ? 'cur' : ''}`} onClick={() => onPick(i * 2 + 2)}>
+              {b}
+            </button>
+          ) : (
+            <span />
+          )}
         </div>
       ))}
     </div>
@@ -85,17 +113,94 @@ export function GameScreen(props: { opts: GameOptions; onExit: () => void; onRec
   const { record, chess, turn } = g
   const [selected, setSelected] = useState<Square | null>(null)
   const [promo, setPromo] = useState<{ from: Square; to: Square } | null>(null)
+  const [premove, setPremove] = useState<{ from: Square; to: Square } | null>(null)
   const [flipped, setFlipped] = useState(false)
   const [hideResult, setHideResult] = useState(false)
+  const [muted, setMutedState] = useState(isMuted)
+  /** null — живая позиция; число — сколько полуходов показываем при просмотре */
+  const [viewPly, setViewPly] = useState<number | null>(null)
   const now = useNow(!!record?.clocks && !record.result)
+
+  const history = useMemo(() => chess.history({ verbose: true }), [chess])
+  const total = history.length
+  const viewing = viewPly !== null && viewPly < total
+  const shownPly = viewing ? viewPly : total
+  const shown = useMemo(
+    () => (viewing ? replay((record?.moves ?? []).slice(0, shownPly)) : chess),
+    [viewing, shownPly, record?.moves, chess],
+  )
+  const mat = useMemo(() => material(shown), [shown])
 
   useEffect(() => {
     setHideResult(false)
     setSelected(null)
+    setPremove(null)
   }, [record?.id, record?.result])
 
-  const history = useMemo(() => chess.history({ verbose: true }), [chess])
-  const mat = useMemo(() => material(chess), [chess])
+  // Новый ход: возвращаемся к живой позиции и играем звук
+  const prevTotal = useRef<number | null>(null)
+  useEffect(() => {
+    setViewPly(null)
+    if (prevTotal.current !== null && total === prevTotal.current + 1) play(moveSound(history[total - 1]))
+    prevTotal.current = total
+  }, [total, history])
+
+  // Звук конца партии
+  const prevResult = useRef(record?.result ?? null)
+  useEffect(() => {
+    const r = record?.result ?? null
+    if (r && !prevResult.current) {
+      const mine = record?.myColor
+      play(r.winner === null ? 'draw' : !mine || r.winner === mine ? 'win' : 'lose')
+    }
+    prevResult.current = r
+  }, [record?.result, record?.myColor])
+
+  // Тиканье, когда у меня меньше 10 секунд
+  const watched: Color | null = record ? (record.myColor ?? turn) : null
+  const myMs = record && watched && turn === watched ? liveClock(record, watched, now) : null
+  const tickSec = myMs !== null && myMs > 0 && myMs <= 10_000 && record?.moves.length ? Math.ceil(myMs / 1000) : 0
+  useEffect(() => {
+    if (tickSec) play('tick')
+  }, [tickSec])
+
+  const goTo = useCallback(
+    (ply: number) => {
+      const p = Math.max(0, Math.min(total, ply))
+      if (p > shownPly && p === shownPly + 1) play(moveSound(history[p - 1]))
+      else if (p !== shownPly) play('premove')
+      setViewPly(p >= total ? null : p)
+      setSelected(null)
+    },
+    [total, shownPly, history],
+  )
+
+  // Стрелки клавиатуры на компьютере
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement)?.tagName === 'INPUT') return
+      if (e.key === 'ArrowLeft') goTo(shownPly - 1)
+      else if (e.key === 'ArrowRight') goTo(shownPly + 1)
+      else if (e.key === 'ArrowUp' || e.key === 'Home') goTo(0)
+      else if (e.key === 'ArrowDown' || e.key === 'End') goTo(total)
+      else return
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [goTo, shownPly, total])
+
+  const local = record?.myColor === null
+  const canPremove =
+    !!record && !local && !record.result && g.link !== 'closed' && turn !== record.myColor && !viewing
+
+  // Как только наступил наш ход — выполняем предход (или тихо отменяем, если он стал невозможен)
+  useEffect(() => {
+    if (!premove || !g.canMove || viewing) return
+    const legal = chess.moves({ square: premove.from, verbose: true }).filter((m) => m.to === premove.to)
+    setPremove(null)
+    if (legal.length) g.move(premove.from, premove.to, legal.some((m) => m.promotion) ? 'q' : undefined)
+  }, [premove, g, chess, viewing])
 
   if (!record) {
     return (
@@ -108,11 +213,11 @@ export function GameScreen(props: { opts: GameOptions; onExit: () => void; onRec
     )
   }
 
-  const local = record.myColor === null
+  const myPieceColor: Color = local ? turn : record.myColor!
   const bottom: Color = local ? (flipped ? 'b' : 'w') : flipped ? (record.myColor === 'w' ? 'b' : 'w') : record.myColor!
   const top: Color = bottom === 'w' ? 'b' : 'w'
   const nameOf = (c: Color) => (c === 'w' ? record.white : record.black)
-  const last = history[history.length - 1]
+  const last = shownPly > 0 ? history[shownPly - 1] : undefined
 
   const tryMove = (from: Square, to: Square) => {
     const legal = chess.moves({ square: from, verbose: true }).filter((m) => m.to === to)
@@ -125,30 +230,41 @@ export function GameScreen(props: { opts: GameOptions; onExit: () => void; onRec
     return g.move(from, to)
   }
 
-  // Подсветка: последний ход, выбранная фигура, возможные ходы, шах
-  // Сплошные цвета по цвету поля, чтобы золото не смешивалось с синим в грязный оттенок
+  const setPre = (from: Square, to: Square) => {
+    setPremove({ from, to })
+    setSelected(null)
+    play('premove')
+  }
+
+  // Подсветка: сплошные цвета по цвету поля, чтобы золото не смешивалось с синим в грязный оттенок
   const isLight = (sq: string) => (sq.charCodeAt(0) - 96 + Number(sq[1])) % 2 === 1
   const mark = (sq: string, strong = false): CSSProperties => ({
     backgroundColor: isLight(sq) ? (strong ? '#ffd978' : '#fde7a8') : strong ? '#f0bf3f' : '#e9c869',
   })
+  const preMark = (sq: string): CSSProperties => ({ backgroundColor: isLight(sq) ? '#a9bcf5' : '#3f5cc0' })
+  const dot = (capture: boolean) =>
+    capture
+      ? 'radial-gradient(circle, transparent 58%, rgba(19,36,90,.28) 60%)'
+      : 'radial-gradient(circle, rgba(19,36,90,.28) 22%, transparent 24%)'
+
   const styles: Record<string, CSSProperties> = {}
   if (last) {
     styles[last.from] = mark(last.from)
     styles[last.to] = mark(last.to)
   }
-  if (selected) {
-    styles[selected] = mark(selected, true)
-    for (const m of chess.moves({ square: selected, verbose: true })) {
-      styles[m.to] = {
-        ...styles[m.to],
-        backgroundImage: m.captured
-          ? 'radial-gradient(circle, transparent 58%, rgba(19,36,90,.28) 60%)'
-          : 'radial-gradient(circle, rgba(19,36,90,.28) 22%, transparent 24%)',
-      }
-    }
+  if (premove && !viewing) {
+    styles[premove.from] = preMark(premove.from)
+    styles[premove.to] = preMark(premove.to)
   }
-  if (chess.inCheck()) {
-    const king = chess.findPiece({ type: 'k', color: turn })[0]
+  if (selected && !viewing) {
+    styles[selected] = mark(selected, true)
+    const targets = g.canMove
+      ? chess.moves({ square: selected, verbose: true }).map((m) => ({ to: m.to, cap: !!m.captured }))
+      : premoveTargets(chess.fen(), selected).map((to) => ({ to, cap: !!chess.get(to as Square) }))
+    for (const t of targets) styles[t.to] = { ...styles[t.to], backgroundImage: dot(t.cap) }
+  }
+  if (shown.inCheck()) {
+    const king = shown.findPiece({ type: 'k', color: shown.turn() })[0]
     if (king) {
       styles[king] = {
         ...styles[king],
@@ -172,6 +288,7 @@ export function GameScreen(props: { opts: GameOptions; onExit: () => void; onRec
   if (res) status = { text: resultTitle, tone: 'over' }
   else if (chess.inCheck()) status = { text: `Шах! Ход ${turn === 'w' ? 'белых' : 'чёрных'}`, tone: 'check' }
   else if (local) status = { text: `Ход ${turn === 'w' ? 'белых' : 'чёрных'}`, tone: '' }
+  else if (premove) status = { text: 'Предход готов', tone: 'pre' }
   else status = turn === record.myColor ? { text: 'Ваш ход', tone: 'mine' } : { text: 'Ход соперника', tone: '' }
 
   const bar = (c: Color) => (
@@ -186,6 +303,8 @@ export function GameScreen(props: { opts: GameOptions; onExit: () => void; onRec
       you={!local && record.myColor === c}
     />
   )
+
+  const canInteract = !viewing && (g.canMove || canPremove)
 
   const actions = (
     <nav className="dock" aria-label="Действия в партии">
@@ -245,11 +364,11 @@ export function GameScreen(props: { opts: GameOptions; onExit: () => void; onRec
       <div className="game">
         <div className="board-col">
           {bar(top)}
-          <div className="board-wrap">
+          <div className={`board-wrap ${viewing ? 'viewing' : ''}`}>
             <Chessboard
               options={{
                 id: 'main',
-                position: chess.fen(),
+                position: shown.fen(),
                 boardOrientation: bottom === 'w' ? 'white' : 'black',
                 lightSquareStyle: { backgroundColor: LIGHT },
                 darkSquareStyle: { backgroundColor: DARK },
@@ -258,17 +377,44 @@ export function GameScreen(props: { opts: GameOptions; onExit: () => void; onRec
                 squareStyles: styles,
                 animationDurationInMs: 160,
                 allowDrawingArrows: true,
-                canDragPiece: ({ piece }) => g.canMove && piece.pieceType[0] === turn,
-                onPieceDrop: ({ sourceSquare, targetSquare }) =>
-                  !!targetSquare && g.canMove && tryMove(sourceSquare as Square, targetSquare as Square),
+                canDragPiece: ({ piece }) => canInteract && piece.pieceType[0] === myPieceColor,
+                onPieceDrop: ({ sourceSquare, targetSquare }) => {
+                  if (!targetSquare || sourceSquare === targetSquare || viewing) return false
+                  if (g.canMove) return tryMove(sourceSquare as Square, targetSquare as Square)
+                  if (canPremove) setPre(sourceSquare as Square, targetSquare as Square)
+                  return false
+                },
                 onSquareClick: ({ square, piece }) => {
-                  if (!g.canMove) return
-                  if (selected && selected !== square && tryMove(selected, square as Square)) return
-                  if (piece && piece.pieceType[0] === turn && selected !== square) setSelected(square as Square)
-                  else if (!promo) setSelected(null)
+                  const sq = square as Square
+                  if (viewing) return goTo(total) // нажатие на доску при просмотре — назад к игре
+                  const own = !!piece && piece.pieceType[0] === myPieceColor
+                  if (g.canMove) {
+                    if (selected && selected !== sq && tryMove(selected, sq)) return
+                    if (own && selected !== sq) setSelected(sq)
+                    else if (!promo) setSelected(null)
+                    return
+                  }
+                  if (!canPremove) return
+                  if (selected && selected !== sq && !own) return setPre(selected, sq)
+                  if (own && selected !== sq) {
+                    setSelected(sq)
+                    setPremove(null)
+                  } else {
+                    setSelected(null)
+                    setPremove(null)
+                  }
                 },
               }}
             />
+
+            {viewing && (
+              <button className="view-chip" onClick={() => goTo(total)}>
+                {shownPly === 0
+                  ? 'Начальная позиция'
+                  : `После ${Math.ceil(shownPly / 2)}${shownPly % 2 ? '.' : '…'} ${history[shownPly - 1].san}`}{' '}
+                · к игре
+              </button>
+            )}
 
             {promo && (
               <div className="overlay" onClick={() => setPromo(null)}>
@@ -313,7 +459,10 @@ export function GameScreen(props: { opts: GameOptions; onExit: () => void; onRec
                         {g.rematch === 'sent' ? 'Ждём ответа…' : local ? 'Новая партия' : 'Реванш'}
                       </button>
                     )}
-                    <button className="btn soft" onClick={() => setHideResult(true)}>Посмотреть доску</button>
+                    <button className="btn soft" onClick={() => { setHideResult(true); goTo(0) }}>
+                      Разобрать партию
+                    </button>
+                    <button className="btn ghost" onClick={() => setHideResult(true)}>Посмотреть доску</button>
                   </div>
                 </div>
               </div>
@@ -344,9 +493,33 @@ export function GameScreen(props: { opts: GameOptions; onExit: () => void; onRec
           <div className="card moves-card">
             <div className="card-head">
               <h2>Ходы</h2>
-              <span className="aside">{history.length ? `${Math.ceil(history.length / 2)}-й ход` : ''}</span>
+              <button
+                className="icon-btn"
+                aria-label={muted ? 'Включить звук' : 'Выключить звук'}
+                onClick={() => {
+                  setMuted(!muted)
+                  setMutedState(!muted)
+                  if (muted) play('move')
+                }}
+              >
+                {muted ? <IconMute /> : <IconSound />}
+              </button>
             </div>
-            <MoveList sans={history.map((m) => m.san)} />
+            <MoveList sans={history.map((m) => m.san)} current={shownPly - 1} onPick={goTo} />
+            <div className="nav-row">
+              <button className="nav-btn" disabled={shownPly === 0} onClick={() => goTo(0)} aria-label="В начало">
+                <IconFirst />
+              </button>
+              <button className="nav-btn" disabled={shownPly === 0} onClick={() => goTo(shownPly - 1)} aria-label="Ход назад">
+                <IconPrev />
+              </button>
+              <button className="nav-btn" disabled={!viewing} onClick={() => goTo(shownPly + 1)} aria-label="Ход вперёд">
+                <IconNext />
+              </button>
+              <button className={`nav-btn ${viewing ? 'live' : ''}`} disabled={!viewing} onClick={() => goTo(total)} aria-label="К текущей позиции">
+                <IconLast />
+              </button>
+            </div>
           </div>
 
           {actions}
